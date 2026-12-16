@@ -44,6 +44,23 @@
    (empty_cache does not help), so "Render Splat" ran out of memory after a few views. 2x2 and 3x3 inverses are
    computed in closed form on the GPU (the adjugate over the determinant); other sizes go through the CPU.
    Measured 2026-12-14.
+
+9) Render Splat chunk padding (see the code below).
+
+10) Matrix products, wider than fix 1: with an inner size above 128 the GPU returns wrong values (relative error
+    about 0.5-0.8) when the result has fewer than 16 columns, in every layout and in fp16 too, and when it has fewer
+    than 16 rows and the right operand is a transposed view. This hits F.linear with fewer than 16 outputs (fix 1
+    only covered fewer than 16 rows), @ / matmul / mm / bmm / addmm / baddbmm / mv, and einsum (which calls bmm
+    inside ATen, so it is wrapped on its own). We zero-pad the result to 16 columns and slice, or make the right
+    operand contiguous. With an inner size of 128 or less every shape tried was correct. Found porting DiffLocks,
+    measured 2026-12-16.
+
+11) masked_select with a mask that must be broadcast (e.g. an (N,1) mask on (N,2) data) returns wrong values. Both
+    are broadcast to one shape first. Measured 2026-12-16.
+
+12) grid_sample with a non-contiguous input returns wrong values, and the wrong graph is then cached for that
+    shape, so later contiguous calls of the same shape are wrong too. Inputs are made contiguous first.
+    Measured 2026-12-16.
 """
 import importlib.abc
 import importlib.util
@@ -54,19 +71,213 @@ import sys
 import torch
 import torch.nn.functional as F
 
-# ---- 1) small-matmul fix -------------------------------------------------------------------------------------
+# ---- 10) matrix products with few rows or columns (also the helpers fix 1 uses) -----------------------------------
+MIN_ROWS = 16      # fewer result rows or columns than this can be wrong ...
+MAX_SAFE_K = 128   # ... but only when the inner (contracted) size is above this
+_matmul = torch.matmul
+
+
+def _is_mps(*ts):
+    return any(isinstance(t, torch.Tensor) and t.device.type == "mps" for t in ts)
+
+
+def _mm_fix_kind(a, b):
+    """'pad', 'contig' or None for a (..., M, K) @ b (..., K, N); 1-D a or b allowed."""
+    if not (isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor)) or not _is_mps(a, b):
+        return None
+    if a.dim() == 0 or b.dim() == 0 or a.shape[-1] <= MAX_SAFE_K:
+        return None
+    m = 1 if a.dim() == 1 else a.shape[-2]
+    n = 1 if b.dim() == 1 else b.shape[-1]
+    if n < MIN_ROWS:
+        return "pad"
+    if m < MIN_ROWS and b.dim() >= 2 and not b.is_contiguous():
+        return "contig"
+    return None
+
+
+def _mps_mm(orig, a, b):
+    """orig(a, b), or an equivalent torch.matmul that avoids the MPS wrong-result cases."""
+    kind = _mm_fix_kind(a, b)
+    if kind is None:
+        return orig(a, b)
+    a2 = a.unsqueeze(-2) if a.dim() == 1 else a
+    b2 = b.unsqueeze(-1) if b.dim() == 1 else b
+    if kind == "pad":
+        n = b2.shape[-1]
+        pad = b2.new_zeros(*b2.shape[:-1], MIN_ROWS - n)
+        out = _matmul(a2, torch.cat([b2, pad], -1))[..., :n].contiguous()
+    else:
+        out = _matmul(a2, b2.contiguous())
+    if b.dim() == 1:
+        out = out.squeeze(-1)
+    if a.dim() == 1:
+        out = out.squeeze(-2)
+    return out
+
+
+def _wrap_mm(owner, name, orig_fn=None):
+    orig = orig_fn or getattr(owner, name)
+
+    def op(a, b, *args, **kwargs):
+        if args or kwargs:
+            return orig(a, b, *args, **kwargs)
+        return _mps_mm(orig, a, b)
+
+    op.__name__ = name
+    op.__doc__ = orig.__doc__
+    setattr(owner, name, op)
+
+
+for _owner, _names in ((torch, ("matmul", "mm", "bmm", "mv")),
+                       (torch.Tensor, ("matmul", "mm", "bmm", "mv", "__matmul__"))):
+    for _n in _names:
+        _wrap_mm(_owner, _n)
+_rmatmul = torch.Tensor.__rmatmul__
+torch.Tensor.__rmatmul__ = lambda self, other: _mps_mm(_matmul, other, self) if isinstance(other, torch.Tensor) else _rmatmul(self, other)
+
+
+def _wrap_add_mm(owner, name):
+    orig = getattr(owner, name)
+
+    def op(input, a, b, *, beta=1, alpha=1, **kwargs):
+        if kwargs or _mm_fix_kind(a, b) is None:
+            return orig(input, a, b, beta=beta, alpha=alpha, **kwargs)
+        prod = _mps_mm(_matmul, a, b)
+        if alpha != 1:
+            prod = prod * alpha
+        return prod if beta == 0 else (input if beta == 1 else input * beta) + prod
+
+    op.__name__ = name
+    op.__doc__ = orig.__doc__
+    setattr(owner, name, op)
+
+
+for _owner in (torch, torch.Tensor):
+    for _n in ("addmm", "baddbmm"):
+        if hasattr(_owner, _n):
+            _wrap_add_mm(_owner, _n)
+
+_einsum = torch.einsum
+_LETTERS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+
+def _einsum2(eq, x, y):
+    """Two-operand einsum as permute + reshape + (fixed) batched matmul. Returns None if it can't."""
+    eq = eq.replace(" ", "")
+    if "->" not in eq:
+        return None
+    lhs, out = eq.split("->")
+    ins = lhs.split(",")
+    if len(ins) != 2:
+        return None
+    if "..." in eq:  # spell the ellipsis out with unused letters, right-aligned like broadcasting
+        free = "".join(c for c in _LETTERS if c not in eq)
+        counts = [t.dim() - len(s.replace("...", "")) if "..." in s else 0 for s, t in zip(ins, (x, y))]
+        if min(counts) < 0:
+            return None
+        ell = free[:max(counts)]
+        ins = [s.replace("...", ell[len(ell) - k:] if k else "") for s, k in zip(ins, counts)]
+        out = out.replace("...", ell)
+    sx, sy = ins
+    if len(set(sx)) != len(sx) or len(set(sy)) != len(sy) or len(set(out)) != len(out):
+        return None  # diagonals etc.: leave to torch
+    if len(sx) != x.dim() or len(sy) != y.dim():
+        return None
+    # indices only in one operand and not in the output are summed away first
+    keep_x = [c for c in sx if c in sy or c in out]
+    keep_y = [c for c in sy if c in sx or c in out]
+    if len(keep_x) != len(sx):
+        x = x.sum([i for i, c in enumerate(sx) if c not in keep_x])
+    if len(keep_y) != len(sy):
+        y = y.sum([i for i, c in enumerate(sy) if c not in keep_y])
+    sx, sy = "".join(keep_x), "".join(keep_y)
+    size = {**{c: x.shape[i] for i, c in enumerate(sx)}, **{c: y.shape[i] for i, c in enumerate(sy)}}
+    for c in set(sx) & set(sy):
+        if x.shape[sx.index(c)] != y.shape[sy.index(c)]:
+            return None  # broadcasting a shared index: leave to torch
+    batch = [c for c in out if c in sx and c in sy]
+    left = [c for c in sx if c not in sy]
+    right = [c for c in sy if c not in sx]
+    contr = [c for c in sx if c in sy and c not in out]
+    if any(c not in sx and c not in sy for c in out):
+        return None
+    if math.prod(size[c] for c in contr) <= MAX_SAFE_K:
+        return None  # safe size: torch's own einsum is fine
+    xb = x.permute([sx.index(c) for c in batch + left + contr])
+    yb = y.permute([sy.index(c) for c in batch + contr + right])
+    B = math.prod(size[c] for c in batch)
+    M = math.prod(size[c] for c in left)
+    K = math.prod(size[c] for c in contr)
+    N = math.prod(size[c] for c in right)
+    if M >= MIN_ROWS and N >= MIN_ROWS:
+        return None  # not a wrong-result shape: torch's own einsum is fine
+    r = _mps_mm(_matmul, xb.reshape(B, M, K), yb.reshape(B, K, N))
+    r = r.reshape([size[c] for c in batch + left + right])
+    return r.permute([(batch + left + right).index(c) for c in out])
+
+
+def einsum(*args):
+    if len(args) == 3 and isinstance(args[0], str) and _is_mps(args[1], args[2]):
+        r = _einsum2(args[0], args[1], args[2])
+        if r is not None:
+            return r
+    elif len(args) == 2 and isinstance(args[0], str) and isinstance(args[1], (list, tuple)) and len(args[1]) == 2 \
+            and _is_mps(*args[1]):
+        r = _einsum2(args[0], *args[1])
+        if r is not None:
+            return r
+    return _einsum(*args)
+
+
+einsum.__doc__ = _einsum.__doc__
+torch.einsum = einsum
+
+# ---- 1) small-matmul fix, and 10) for layers with few outputs ------------------------------------------------------
 _linear = F.linear
-MIN_ROWS = 16
 
 
 def linear(input, weight, bias=None):
-    if input.device.type == "mps" and input.dim() >= 1 and weight.dim() == 2 and math.prod(input.shape[:-1]) < MIN_ROWS:
-        out = input @ weight.t().contiguous()
+    if (input.device.type == "mps" and input.dim() >= 1 and weight.dim() == 2
+            and (math.prod(input.shape[:-1]) < MIN_ROWS or weight.shape[0] < MIN_ROWS)):
+        out = _mps_mm(_matmul, input, weight.t())
         return out if bias is None else out + bias
     return _linear(input, weight, bias)
 
 
 F.linear = linear
+torch.nn.functional.linear = linear
+
+# ---- 11) masked_select with a broadcast mask -----------------------------------------------------------------------
+_masked_select = torch.masked_select
+_t_masked_select = torch.Tensor.masked_select
+
+
+def _ms_args(input, mask):
+    if isinstance(input, torch.Tensor) and input.device.type == "mps" and input.shape != mask.shape:
+        input, mask = torch.broadcast_tensors(input, mask)
+        return input.contiguous(), mask.contiguous()
+    return input, mask
+
+
+def masked_select(input, mask, *args, **kwargs):
+    return _masked_select(*_ms_args(input, mask), *args, **kwargs)
+
+
+torch.masked_select = masked_select
+torch.Tensor.masked_select = lambda self, mask: _t_masked_select(*_ms_args(self, mask))
+
+# ---- 12) grid_sample on non-contiguous inputs ----------------------------------------------------------------------
+_grid_sample = F.grid_sample
+
+
+def grid_sample(input, grid, *args, **kwargs):
+    if input.device.type == "mps":
+        input, grid = input.contiguous(), grid.contiguous()
+    return _grid_sample(input, grid, *args, **kwargs)
+
+
+F.grid_sample = grid_sample
 
 # ---- 4) conv2d on strided MPS views ------------------------------------------------------------------------------
 _conv2d = F.conv2d

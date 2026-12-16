@@ -14,7 +14,7 @@ SD 1.5 at 512x512, 20 steps: **about 10 s on the GPU** (167 s on CPU).
 4. **`MPS backend out of memory`** in a later node. PyTorch keeps freed GPU buffers cached and ComfyUI only clears the cache when models load or unload.
 5. **More MPS bugs on this GPU** (2026-12-09 to 2026-12-14): strided conv2d fails, fp16 layer_norm returns NaN, int64 reductions crash the Metal compiler, sorting returns wrong results, the 3x3 matrix inverse leaks memory, and changing tensor shapes force a recompile each time.
 
-`scripts/mps_fix.py` fixes 2 to 5 (parts 1-9 in its docstring) and is loaded by `scripts/run.sh` before ComfyUI starts. The details, measurements and error messages for each are in [SKILL.md](SKILL.md).
+`scripts/mps_fix.py` fixes 2 to 5 (parts 1-12 in its docstring) and is loaded by `scripts/run.sh` before ComfyUI starts. The details, measurements and error messages for each are in [SKILL.md](SKILL.md).
 
 ## Quick start
 
@@ -92,8 +92,9 @@ SKILL.md                      full procedure, failure table, gotchas
 scripts/build-torch.sh        PyTorch 2.7.1 from source (MPS on, no Xcode)
 scripts/build-torchvision.sh  torchvision 0.22.1 against that build
 scripts/install-comfyui.sh    ComfyUI + venv + wheels + fix + launcher
-scripts/mps_fix.py            the workarounds, parts 1-9 (read the docstring)
+scripts/mps_fix.py            the workarounds, parts 1-12 (read the docstring)
 scripts/run.sh                launcher that loads mps_fix.py first
+scripts/test-mps-fix-10-12.py checks parts 10-12 against the CPU
 scripts/test-*.py             reproduce and verify each problem
 mac-app/                      the two Mac apps (Swift source, icons, build.sh)
 automatic1111/                Stable Diffusion WebUI: installer, launcher, F.linear fix, tests
